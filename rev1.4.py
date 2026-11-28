@@ -23,7 +23,7 @@
 import json, os, re, shutil, subprocess, tempfile, tkinter as tk, zipfile, threading, queue
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
-title = "integrated asic platform rev1.31 (28/11/2026)"
+title = "integrated asic platform rev1.32 (28/11/2026)"
 filetype = ".eda2" # fix this in later revs, might get confused
 var1 = " "
 var2 = " "
@@ -48,8 +48,7 @@ class eda(tk.Tk):
         self.waveform_path = None
         self.gtkwave_path = self.load_gtkwave_path()
         self.protocol("WM_DELETE_WINDOW", self.close_app)
-        # Tool locations are resolved from the EDA2 dependencies folder or the
-        # user's existing Desktop installation. No shell command is built from paths.
+        # Tool locations are resolved from the shared EDA2/dependencies folder.
         self.oss_cad_suite = None
         self.yosys_running = False
         self.yosys_queue = queue.Queue()
@@ -1219,13 +1218,286 @@ class eda(tk.Tk):
         lines.append('}')
         return "\n".join(lines)
 
+    def find_node_executable(self):
+        """Find Node.js from PATH, common Windows install locations, or EDA dependencies."""
+        executable = "node.exe" if os.name == "nt" else "node"
+
+        # First use the PATH inherited by EDA2. This is the normal installation route.
+        located = shutil.which(executable) or shutil.which("node")
+        if located and Path(located).is_file():
+            return str(Path(located).resolve())
+
+        # Check standard machine-wide Windows installation locations. Avoid
+        # machine-specific Desktop paths; portable deployments should bundle Node
+        # under EDA/dependencies/nodejs/node.exe.
+        candidates = []
+        if os.name == "nt":
+            home = Path.home()
+            candidates.extend([
+                Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "node.exe",
+                Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "nodejs" / "node.exe",
+                Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local"))) / "Programs" / "nodejs" / "node.exe",
+            ])
+
+        # Also support a portable Node.js installation inside EDA/dependencies.
+        if self.dependencies_dir.is_dir():
+            candidates.extend([
+                self.dependencies_dir / "node.exe",
+                self.dependencies_dir / "nodejs" / "node.exe",
+                self.dependencies_dir / "node" / "node.exe",
+            ])
+
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate.resolve())
+
+        # Last-resort portable search. Prune node_modules to avoid scanning ELK packages.
+        if self.dependencies_dir.is_dir():
+            for current_root, dirnames, filenames in os.walk(self.dependencies_dir):
+                dirnames[:] = [name for name in dirnames if name.casefold() != "node_modules"]
+                for filename in filenames:
+                    if filename.casefold() == executable.casefold():
+                        return str((Path(current_root) / filename).resolve())
+        return None
+
+    def build_elk_gate_graph(self, json_path, top):
+        """Convert Yosys JSON into an ELK graph with real cell pins and bus edges."""
+        data = json.loads(Path(json_path).read_text(encoding="utf-8"))
+        modules = data.get("modules", {})
+        if top not in modules:
+            raise ValueError(f"Top module '{top}' is not present in {Path(json_path).name}.")
+        module = modules[top]
+        cells = module.get("cells", {})
+
+        def safe(value):
+            return "n_" + re.sub(r"[^A-Za-z0-9_]+", "_", str(value))
+
+        children = []
+        drivers, sinks = {}, {}
+        node_meta = {}
+        port_meta = {}
+
+        # Top-level ports are represented as small interface blocks.
+        for pname, port in module.get("ports", {}).items():
+            bits = [str(bit) for bit in port.get("bits", [])]
+            direction = port.get("direction", "input")
+            node_id = safe("top_" + pname)
+            pin_id = safe(node_id + "_pin")
+            label = pname + (f" [{len(bits)-1}:0]" if len(bits) > 1 else "")
+            side = "EAST" if direction == "input" else "WEST"
+            children.append({
+                "id": node_id, "width": max(90, 18 + len(label) * 7), "height": 38,
+                "ports": [{"id": pin_id, "width": 8, "height": 8,
+                           "layoutOptions": {"elk.port.side": side}}],
+                "layoutOptions": {"elk.portConstraints": "FIXED_SIDE"}
+            })
+            node_meta[node_id] = {"kind": "top", "label": label}
+            port_meta[pin_id] = {"label": label, "side": side, "kind": "top"}
+            target = drivers if direction == "input" else sinks if direction == "output" else None
+            if target is not None:
+                for bit in bits:
+                    target.setdefault(bit, []).append((node_id, pin_id))
+
+        # Every generic or technology-mapped cell gets one node and one port per pin.
+        for cname, cell in cells.items():
+            node_id = safe("cell_" + cname)
+            directions = cell.get("port_directions", {})
+            connections = cell.get("connections", {})
+            ports = []
+            pin_rows = []
+            for pname in sorted(connections):
+                direction = directions.get(pname, "inout")
+                bits = [str(bit) for bit in connections[pname]]
+                suffix = f" [{len(bits)-1}:0]" if len(bits) > 1 else ""
+                label = pname + suffix
+                pin_id = safe(node_id + "_pin_" + pname)
+                side = "EAST" if direction == "output" else "WEST"
+                ports.append({
+                    "id": pin_id, "width": 8, "height": 8,
+                    "layoutOptions": {"elk.port.side": side}
+                })
+                pin_rows.append((pin_id, label, side, direction))
+                port_meta[pin_id] = {"label": label, "side": side, "kind": "cell"}
+                target = drivers if direction == "output" else sinks if direction == "input" else None
+                if target is not None:
+                    for bit in bits:
+                        target.setdefault(bit, []).append((node_id, pin_id))
+            cell_type = str(cell.get("type", "cell"))
+            instance_label = str(cname)
+            max_chars = max([len(instance_label), len(cell_type)] + [len(row[1]) for row in pin_rows] + [8])
+            width = max(112, min(260, 28 + max_chars * 7))
+            height = 34 + max(1, len(pin_rows)) * 19
+            children.append({
+                "id": node_id, "width": width, "height": height,
+                "ports": ports,
+                "layoutOptions": {"elk.portConstraints": "FIXED_SIDE"}
+            })
+            node_meta[node_id] = {
+                "kind": "cell", "instance": instance_label,
+                "cell_type": cell_type, "pins": pin_rows
+            }
+
+        # Resolve readable net names. Prefer the shortest user-visible alias.
+        bit_names = {}
+        for net_name, net in module.get("netnames", {}).items():
+            if net_name.startswith("$") or len(net_name) > 64:
+                continue
+            bits = net.get("bits", [])
+            for index, bit in enumerate(bits):
+                bit = str(bit)
+                label = net_name if len(bits) == 1 else f"{net_name}[{index}]"
+                previous = bit_names.get(bit)
+                if previous is None or (len(label), label) < (len(previous), previous):
+                    bit_names[bit] = label
+
+        # Constants are explicit source nodes rather than dangling connections.
+        constants = sorted({bit for bit in sinks if bit in {"0", "1", "x", "z"}})
+        for constant in constants:
+            node_id = safe("constant_" + constant)
+            pin_id = safe(node_id + "_out")
+            children.append({
+                "id": node_id, "width": 42, "height": 32,
+                "ports": [{"id": pin_id, "width": 8, "height": 8,
+                           "layoutOptions": {"elk.port.side": "EAST"}}],
+                "layoutOptions": {"elk.portConstraints": "FIXED_SIDE"}
+            })
+            node_meta[node_id] = {"kind": "constant", "label": constant}
+            port_meta[pin_id] = {"label": constant, "side": "EAST", "kind": "constant"}
+            drivers.setdefault(constant, []).append((node_id, pin_id))
+
+        grouped = {}
+        for bit in set(drivers) & set(sinks):
+            for source_node, source_port in drivers[bit]:
+                for target_node, target_port in sinks[bit]:
+                    if source_node == target_node:
+                        continue
+                    key = (source_node, source_port, target_node, target_port)
+                    grouped.setdefault(key, set()).add(bit_names.get(bit, ""))
+
+        edges = []
+        edge_meta = {}
+        for index, ((source_node, source_port, target_node, target_port), names) in enumerate(grouped.items()):
+            clean_names = sorted(name for name in names if name)
+            if len(clean_names) == 1:
+                label = clean_names[0]
+            elif len(clean_names) > 1:
+                label = f"{len(clean_names)}-bit bus"
+            else:
+                label = ""
+            edge_id = f"edge_{index}"
+            edge = {"id": edge_id, "sources": [source_port], "targets": [target_port]}
+            if label:
+                edge["labels"] = [{"id": edge_id + "_label", "text": label,
+                                   "width": max(24, min(180, len(label) * 6.5)), "height": 13}]
+            edges.append(edge)
+            edge_meta[edge_id] = label
+
+        graph = {
+            "id": str(top), "children": children, "edges": edges,
+            "layoutOptions": {
+                "elk.algorithm": "layered",
+                "elk.direction": "RIGHT",
+                "elk.edgeRouting": "SPLINES",
+                "elk.spacing.nodeNode": "28",
+                "elk.layered.spacing.nodeNodeBetweenLayers": "65",
+                "elk.layered.spacing.edgeNodeBetweenLayers": "18",
+                "elk.layered.spacing.edgeEdgeBetweenLayers": "10",
+                "elk.layered.crossingMinimization.strategy": "LAYER_SWEEP",
+                "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
+                "elk.padding": "[top=42,left=35,bottom=35,right=35]"
+            }
+        }
+        return graph, node_meta, port_meta, edge_meta
+
+    def render_elk_gate_svg(self, layout, node_meta, port_meta, edge_meta, svg_path):
+        """Render ELK's positioned graph as a self-contained, zoomable SVG."""
+        from xml.sax.saxutils import escape
+
+        width = max(1, float(layout.get("width", 1)))
+        height = max(1, float(layout.get("height", 1)))
+        graph_title = escape(str(layout.get("id", "")))
+        parts = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100%" height="100%" viewBox="0 0 {width:.1f} {height:.1f}">',
+            '<title>EDA2 gate-level schematic</title>',
+            '<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L8,4 L0,8 z" fill="#111"/></marker></defs>',
+            '<rect width="100%" height="100%" fill="white"/>',
+            f'<text x="{width/2:.1f}" y="24" text-anchor="middle" font-family="Arial" font-size="18" fill="#111">{escape(str(layout.get("id", "")))}</text>'
+        ]
+
+        # Connections are drawn first so that cell symbols and pin labels remain clear.
+        for edge in layout.get("edges", []):
+            label = edge_meta.get(edge.get("id", ""), "")
+            for section in edge.get("sections", []):
+                start = section.get("startPoint")
+                end = section.get("endPoint")
+                if not start or not end:
+                    continue
+                points = [start] + section.get("bendPoints", []) + [end]
+                path = f'M {float(points[0]["x"]):.2f} {float(points[0]["y"]):.2f}'
+                if len(points) == 2:
+                    path += f' L {float(points[1]["x"]):.2f} {float(points[1]["y"]):.2f}'
+                else:
+                    for point in points[1:-1]:
+                        path += f' L {float(point["x"]):.2f} {float(point["y"]):.2f}'
+                    path += f' L {float(points[-1]["x"]):.2f} {float(points[-1]["y"]):.2f}'
+                parts.append(f'<path d="{path}" fill="none" stroke="#111" stroke-width="1.25" marker-end="url(#arrow)"/>')
+            for item in edge.get("labels", []):
+                if "x" in item and "y" in item and item.get("text"):
+                    x = float(item["x"]) + float(item.get("width", 0)) / 2
+                    y = float(item["y"]) + float(item.get("height", 12)) / 2
+                    text = escape(str(item["text"]))
+                    parts.append(f'<text x="{x:.2f}" y="{y:.2f}" text-anchor="middle" font-family="Arial" font-size="9" fill="#111" stroke="white" stroke-width="3" paint-order="stroke">{text}</text>')
+
+        # Cell and interface blocks, with pin labels aligned to ELK's actual ports.
+        for node in layout.get("children", []):
+            node_id = node.get("id", "")
+            meta = node_meta.get(node_id, {})
+            x, y = float(node.get("x", 0)), float(node.get("y", 0))
+            w, h = float(node.get("width", 80)), float(node.get("height", 40))
+            kind = meta.get("kind")
+            parts.append(f'<g id="{escape(node_id)}">')
+            parts.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" fill="white" stroke="#111" stroke-width="1.2"/>')
+            if kind == "cell":
+                instance_text = escape(str(meta.get("instance", "")))
+                cell_type_text = escape(str(meta.get("cell_type", "")))
+                parts.append(f'<text x="{x+w/2:.2f}" y="{y+14:.2f}" text-anchor="middle" font-family="Arial" font-size="10" font-weight="bold" fill="#111">{instance_text}</text>')
+                parts.append(f'<text x="{x+w/2:.2f}" y="{y+26:.2f}" text-anchor="middle" font-family="Arial" font-size="8.5" fill="#333">{cell_type_text}</text>')
+                parts.append(f'<line x1="{x:.2f}" y1="{y+31:.2f}" x2="{x+w:.2f}" y2="{y+31:.2f}" stroke="#777" stroke-width="0.7"/>')
+            else:
+                block_text = escape(str(meta.get("label", "")))
+                parts.append(f'<text x="{x+w/2:.2f}" y="{y+h/2+4:.2f}" text-anchor="middle" font-family="Arial" font-size="10" font-weight="bold" fill="#111">{block_text}</text>')
+            for port in node.get("ports", []):
+                port_id = port.get("id", "")
+                pmeta = port_meta.get(port_id, {})
+                px = x + float(port.get("x", 0)) + float(port.get("width", 8))/2
+                py = y + float(port.get("y", 0)) + float(port.get("height", 8))/2
+                side = pmeta.get("side", "WEST")
+                if kind == "cell":
+                    if side == "WEST":
+                        label_x, anchor = x + 12, "start"
+                        tri = f'{x:.2f},{py-4:.2f} {x+7:.2f},{py:.2f} {x:.2f},{py+4:.2f}'
+                    else:
+                        label_x, anchor = x + w - 12, "end"
+                        tri = f'{x+w:.2f},{py-4:.2f} {x+w-7:.2f},{py:.2f} {x+w:.2f},{py+4:.2f}'
+                    parts.append(f'<polygon points="{tri}" fill="#111"/>')
+                    pin_text = escape(str(pmeta.get("label", "")))
+                    parts.append(f'<text x="{label_x:.2f}" y="{py+3:.2f}" text-anchor="{anchor}" font-family="Arial" font-size="8.5" fill="#111">{pin_text}</text>')
+                else:
+                    # Interface pins are kept visually subtle; the block label is the bus name.
+                    parts.append(f'<circle cx="{px:.2f}" cy="{py:.2f}" r="2.5" fill="#111"/>')
+            parts.append('</g>')
+
+        parts.append('</svg>')
+        Path(svg_path).write_text("\n".join(parts), encoding="utf-8")
+
     def generate_gate_level_schematic(self, json_path=None, output_stem="gate_level_schematic", display_name="generic gate-level"):
-        # Render every cell from the selected Yosys JSON netlist.
+        # Gate-level rendering uses ELK.js for layout; RTL/behavioural views remain on Graphviz.
         if self.project_dir is None:
             messagebox.showwarning("no project", "create or open an EDA2 project first")
             return
         if self.yosys_running:
-            messagebox.showinfo("tool already running", "a yosys/graphviz operation is already running, wait for it to finish")
+            messagebox.showinfo("tool already running", "a yosys/layout operation is already running, wait for it to finish")
             return
         json_path = Path(json_path) if json_path is not None else self.project_dir / "synthesis" / "synthesized.json"
         if not json_path.is_file():
@@ -1241,80 +1513,84 @@ class eda(tk.Tk):
         if not top:
             messagebox.showerror("top module not identified", "EDA2 could not identify a unique top module in synthesized.json.")
             return
-        env, tool_dirs, suite_root = self.tool_environment()
-        graphviz_exe = self.find_icarus_executable("dot", tool_dirs)
-        if graphviz_exe is None:
-            messagebox.showerror("graphviz not found", "could not find dot.exe under EDA/dependencies.")
+
+        node_exe = self.find_node_executable()
+        elk_dir = self.dependencies_dir / "elkjs"
+        elk_package = elk_dir / "node_modules" / "elkjs"
+        if node_exe is None:
+            messagebox.showerror("Node.js not found", "ELK.js needs Node.js. Install Node.js or place node.exe under EDA/dependencies.")
             return
+        if not elk_package.is_dir():
+            messagebox.showerror("ELK.js not found", f"Could not find the local ELK.js installation at:\n{elk_package}\n\nInstall it with npm install elkjs inside EDA/dependencies/elkjs.")
+            return
+
         schematic_dir = self.project_dir / "schematic"
         schematic_dir.mkdir(parents=True, exist_ok=True)
         svg_path = schematic_dir / f"{output_stem}.svg"
-        dot_path = None
-        temporary_svg = None
+        input_path = schematic_dir / f"{output_stem}_elk_input.json"
+        output_path = schematic_dir / f"{output_stem}_elk_layout.json"
+        adapter_path = elk_dir / "eda2_elk_layout.js"
+        adapter_source = r"""const fs = require('fs');
+const ELK = require('elkjs');
+async function main() {
+  const inputPath = process.argv[2];
+  const outputPath = process.argv[3];
+  const graph = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
+  const elk = new ELK();
+  const result = await elk.layout(graph);
+  fs.writeFileSync(outputPath, JSON.stringify(result));
+}
+main().catch(error => { console.error(error && error.stack ? error.stack : error); process.exit(1); });
+"""
         try:
-            json_data = json.loads(json_path.read_text(encoding="utf-8"))
-            cell_count = len(json_data.get("modules", {}).get(top, {}).get("cells", {}))
-            # sfdp is used for larger netlists; dot is retained for small designs
-            # where its left-to-right layered arrangement is clearer.
-            large_layout = cell_count >= 1200
-            sfdp_exe = Path(graphviz_exe).with_name("sfdp.exe" if os.name == "nt" else "sfdp")
-            if large_layout and sfdp_exe.is_file():
-                layout_exe = str(sfdp_exe)
-                layout_name = "sfdp (scalable force-directed)"
-            elif large_layout:
-                layout_exe = graphviz_exe
-                layout_name = "dot (fast polyline fallback; sfdp not found)"
-                large_layout = False
-            else:
-                layout_exe = graphviz_exe
-                layout_name = "dot (layered polyline)"
-            dot_text = self.build_gate_level_dot(json_path, top, large_layout=large_layout)
-            fd, temporary_dot = tempfile.mkstemp(
-                prefix=f"{output_stem}_", suffix=".dot", dir=str(schematic_dir)
-            )
-            os.close(fd)
-            dot_path = Path(temporary_dot)
-            dot_path.write_text(dot_text, encoding="utf-8")
-            fd, temporary_svg_name = tempfile.mkstemp(
-                prefix=f"{output_stem}_render_", suffix=".svg", dir=str(schematic_dir)
-            )
-            os.close(fd)
-            temporary_svg = Path(temporary_svg_name)
+            graph, node_meta, port_meta, edge_meta = self.build_elk_gate_graph(json_path, top)
+            input_path.write_text(json.dumps(graph), encoding="utf-8")
+            adapter_path.write_text(adapter_source, encoding="utf-8")
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            messagebox.showerror("gate level schematic error", f"could not prepare the cell schematic in {schematic_dir}: {exc}")
+            messagebox.showerror("ELK schematic error", f"Could not prepare the ELK graph: {exc}")
             return
+
+        cell_count = len(json.loads(json_path.read_text(encoding="utf-8")).get("modules", {}).get(top, {}).get("cells", {}))
+        edge_count = len(graph.get("edges", []))
         self.yosys_running = True
-        self.consoleprint(f"preparing {display_name} schematic from {json_path.name}...\n")
-        self.consoleprint(f"top module: {top} | {cell_count:,} cells\n")
-        self.consoleprint(f"layout engine: {layout_name}\n")
-        self.consoleprint("rendering individual cells and connections...\n")
+        self.consoleprint(f"preparing {display_name} schematic using ELK.js...\n")
+        self.consoleprint(f"top module: {top} | {cell_count:,} cells | {edge_count:,} bus connections\n")
+        self.consoleprint("ELK.js layered layout started; EDA2 remains responsive.\n")
 
         def worker():
             try:
-                self.yosys_queue.put(("stage", f"Graphviz layout started ({layout_name})..."))
-                #hard 300s timeout so that it doesnt stay hanging forever on large designs, if it times out, the previous SVG is preserved
                 result = subprocess.run(
-                    [layout_exe, "-Tsvg", str(dot_path), "-o", str(temporary_svg)],
-                    cwd=schematic_dir, env=env, capture_output=True, text=True, timeout=300
+                    [node_exe, str(adapter_path), str(input_path), str(output_path)],
+                    cwd=elk_dir, env=os.environ.copy(), capture_output=True, text=True, timeout=300
                 )
-                self.yosys_queue.put(("graphviz", result.stdout, result.stderr, result.returncode))
-                if result.returncode != 0 or not temporary_svg.is_file() or temporary_svg.stat().st_size == 0:
-                    self.yosys_queue.put(("done", False, "graphviz failed to create the gate level schematic. See graphviz output above"))
-                else:
-                    # Replace the previous SVG only after a complete successful render.
-                    os.replace(temporary_svg, svg_path)
-                    self.yosys_queue.put(("done", True, f"{display_name} schematic created using {layout_name}: schematic/{output_stem}.svg"))
+                if result.stdout:
+                    self.yosys_queue.put(("stage", result.stdout))
+                if result.stderr:
+                    self.yosys_queue.put(("stage", result.stderr))
+                if result.returncode != 0:
+                    self.yosys_queue.put(("done", False, f"ELK.js layout failed (Node.js exit code {result.returncode})."))
+                    return
+                if not output_path.is_file() or output_path.stat().st_size == 0:
+                    self.yosys_queue.put(("done", False, "ELK.js completed without producing a layout JSON file."))
+                    return
+                layout = json.loads(output_path.read_text(encoding="utf-8"))
+                temporary_svg = svg_path.with_name(svg_path.stem + "_temporary.svg")
+                self.render_elk_gate_svg(layout, node_meta, port_meta, edge_meta, temporary_svg)
+                if not temporary_svg.is_file() or temporary_svg.stat().st_size == 0:
+                    self.yosys_queue.put(("done", False, "EDA2 could not generate the SVG from ELK's layout."))
+                    return
+                os.replace(temporary_svg, svg_path)
+                self.yosys_queue.put(("done", True, f"{display_name} schematic created using ELK.js: schematic/{output_stem}.svg"))
             except subprocess.TimeoutExpired:
-                self.yosys_queue.put(("done", False, f"graphviz exceeded the 300-second timeout {layout_name}. The previous SVG, if any, is preserved"))
+                self.yosys_queue.put(("done", False, "ELK.js exceeded the 300-second layout timeout. The previous SVG, if any, was preserved."))
             except Exception as exc:
-                self.yosys_queue.put(("done", False, f"{display_name} schematic generation error {exc}"))
+                self.yosys_queue.put(("done", False, f"ELK.js schematic generation error: {exc}"))
             finally:
-                for temporary_path in (dot_path, temporary_svg):
-                    if temporary_path is not None:
-                        try:
-                            temporary_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                for temporary_path in (input_path, output_path):
+                    try:
+                        temporary_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
         threading.Thread(target=worker, daemon=True).start()
         self.after(100, self.poll_yosys_queue)
