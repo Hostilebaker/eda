@@ -23,7 +23,7 @@
 import json, os, re, shutil, subprocess, tempfile, tkinter as tk, zipfile, threading, queue
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
-title = "integrated asic platform rev1.21 (13/11/2026)"
+title = "integrated asic platform rev1.31 (28/11/2026)"
 filetype = ".eda2" # fix this in later revs, might get confused
 var1 = " "
 var2 = " "
@@ -260,11 +260,17 @@ class eda(tk.Tk):
         toolbar = tk.Frame(self, padx=10, pady=8, bg="#f2f2f2")
         toolbar.pack(side="top", fill="x")
         tk.Label(toolbar, text=self.projectlabel(), bg="#f2f2f2", font=(arial, 11, "bold")).pack(side="left")
+        for text, command in [("verilog", self.confirm_verilog), ("synthesis", self.confirm_synthesis)]:
+            tk.Button(toolbar, text=text, font=(arial, 9), command=command).pack(side="left", padx=(10, 0))
+        yosys_menu = tk.Menubutton(toolbar, text="Yosys ▼", font=(arial, 9), relief="raised")
+        yosys_menu.pack(side="left", padx=(10, 0))
+        yosys_options = tk.Menu(yosys_menu, tearoff=0)
+        yosys_options.add_command(label="1. RTL hierarchy", command=self.generate_rtl_schematic)
+        yosys_options.add_command(label="2. RTL logic schematic", command=lambda: self.generate_json_schematic("rtl"))
+        yosys_options.add_command(label="3. Generic gate-level schematic", command=self.generate_gate_level_schematic)
+        yosys_options.add_command(label="4. Sky130 technology-mapped schematic", command=self.generate_technology_mapped_schematic)
+        yosys_menu.configure(menu=yosys_options)
         for text, command in [
-            ("verilog", self.confirm_verilog),
-            ("synthesis", self.confirm_synthesis),
-            ("RTL", self.generate_rtl_schematic),
-            ("gate level", self.generate_gate_level_schematic),
             ("floorplan", self.confirm_floorplan),
             ("STA", self.confirm_sta),
             ("klayout", self.confirm_klayout),
@@ -758,6 +764,12 @@ class eda(tk.Tk):
                         self.consoleprint("Yosys completed: synthesized.v and synthesized.json generated.\n")
                 elif item[0] == "stage":
                     self.consoleprint(item[1] + "\n")
+                elif item[0] == "render_technology":
+                    mapped_json = Path(item[1])
+                    self.yosys_running = False
+                    self.consoleprint("Technology mapping completed. Rendering mapped standard cells...\n")
+                    self.generate_gate_level_schematic(json_path=mapped_json, output_stem="sky130_technology_schematic", display_name="Sky130 technology-mapped")
+                    return
                 elif item[0] == "done":
                     success, detail = item[1], item[2]
                     self.yosys_running = False
@@ -811,7 +823,11 @@ class eda(tk.Tk):
         self.generate_hierarchical_rtl_schematic()
 
     def build_hierarchical_rtl_dot(self, json_path, top):
-        """Build a conventional RTL block diagram with named port anchors."""
+        """Build an architectural RTL schematic with module-level connectivity.
+
+        Primitive cells are used only to identify the interface of the top-level
+        behavioural-logic region. Their internal connections are never drawn.
+        """
         data = json.loads(json_path.read_text(encoding="utf-8"))
         modules = data.get("modules", {})
         if top not in modules:
@@ -819,13 +835,14 @@ class eda(tk.Tk):
         module = modules[top]
         module_names = set(modules)
         cells = module.get("cells", {})
-        instances = {}
-        primitive_cells = []
-        for cell_name, cell in cells.items():
-            if cell.get("type") in module_names:
-                instances[cell_name] = cell
-            else:
-                primitive_cells.append((cell_name, cell))
+        instances = {
+            name: cell for name, cell in cells.items()
+            if cell.get("type") in module_names
+        }
+        primitive_cells = [
+            (name, cell) for name, cell in cells.items()
+            if cell.get("type") not in module_names
+        ]
 
         def esc(value):
             return (str(value).replace("&", "&amp;").replace("<", "&lt;")
@@ -837,38 +854,32 @@ class eda(tk.Tk):
         def port_ident(value):
             return "p_" + re.sub(r"[^A-Za-z0-9_]", "_", str(value))
 
-        def signal_color(name):
-            # Monochrome engineering schematic: all nets use black strokes.
-            return "#000000"
-
         lines = [
             "digraph RTL {",
-            '  graph [rankdir=LR, bgcolor="white", pad="0.30", nodesep="0.48", ranksep="0.90", '
-            'splines=ortho, concentrate=true, overlap=false, outputorder=edgesfirst, fontname="Arial", '
+            # Compact left-to-right layout: tighter rank/node spacing and less
+            # outer padding keep the architecture readable without shrinking text.
+            '  graph [rankdir=LR, bgcolor="white", pad="0.10", nodesep="0.24", ranksep="0.48", '
+            'ratio=compress, splines=curved, concentrate=false, overlap=false, outputorder=edgesfirst, '
+            'fontname="Arial", '
             f'label="{esc(top)}", labelloc=t, fontsize=18];',
             '  node [shape=plain, fontname="Arial", fontsize=10];',
-            '  edge [fontname="Arial", fontsize=9, arrowsize=0.65, penwidth=1.25];'
+            '  edge [color="black", fontcolor="black", fontname="Arial", fontsize=9, '
+            'arrowsize=0.70, penwidth=2.2];'
         ]
 
-        # External interface is kept on the left/right edges of the drawing.
+        # Top-level ports remain explicit interface blocks.
         top_ports = {}
-        input_nodes, output_nodes = [], []
         for port_name, port in module.get("ports", {}).items():
             bits = tuple(str(bit) for bit in port.get("bits", []))
             direction = port.get("direction", "inout")
-            width = len(bits)
-            suffix = f" [{width-1}:0]" if width > 1 else ""
+            suffix = f" [{len(bits)-1}:0]" if len(bits) > 1 else ""
             node_id = ident("topport_" + port_name)
-            color = "#000000"
-            fill = "#ffffff"
-            label = (f'<TABLE BORDER="1" CELLBORDER="0" CELLPADDING="6" COLOR="{color}">'
-                     f'<TR><TD BGCOLOR="{fill}"><B>{esc(port_name + suffix)}</B></TD></TR></TABLE>')
+            label = (f'<TABLE BORDER="1" CELLBORDER="0" CELLPADDING="6" COLOR="black">'
+                     f'<TR><TD><B>{esc(port_name + suffix)}</B></TD></TR></TABLE>')
             lines.append(f'  {node_id} [label=<{label}>];')
             top_ports[port_name] = (node_id, bits, direction)
-            (input_nodes if direction == "input" else output_nodes).append(node_id)
 
-        # Module instances are proper rectangular blocks. Each port has its own
-        # Graphviz port anchor, so wires attach at the correct side of the block.
+        # Real RTL module instances, with named Graphviz ports for every module pin.
         instance_ports = {}
         for instance_name, cell in instances.items():
             node_id = ident(instance_name)
@@ -878,38 +889,95 @@ class eda(tk.Tk):
             for port_name in sorted(connections):
                 direction = directions.get(port_name, "inout")
                 bits = connections[port_name]
-                width = len(bits)
-                suffix = f" [{width-1}:0]" if width > 1 else ""
+                suffix = f" [{len(bits)-1}:0]" if len(bits) > 1 else ""
                 anchor = port_ident(port_name)
-                color = "#000000"
                 row = (f'<TR><TD PORT="{anchor}" ALIGN="LEFT">'
-                       f'<FONT COLOR="{color}">{"▶" if direction == "input" else "◀" if direction == "output" else "◆"}</FONT> '
+                       f'{"▶" if direction == "input" else "◀" if direction == "output" else "◆"} '
                        f'{esc(port_name + suffix)}</TD></TR>')
                 (in_rows if direction == "input" else out_rows).append(row)
                 instance_ports[(instance_name, port_name)] = (node_id, anchor, direction)
-            port_table = (
-                '<TABLE BORDER="1" CELLBORDER="0" CELLPADDING="5" CELLSPACING="0" COLOR="#000000">'
-                f'<TR><TD COLSPAN="1" BGCOLOR="#ffffff"><B>{esc(instance_name)}</B><BR/>'
+            table = (
+                '<TABLE BORDER="1" CELLBORDER="0" CELLPADDING="5" CELLSPACING="0" COLOR="black">'
+                f'<TR><TD><B>{esc(instance_name)}</B><BR/>'
                 f'<FONT POINT-SIZE="9">{esc(cell.get("type", "module"))}</FONT></TD></TR>'
                 + "".join(in_rows + out_rows) + '</TABLE>'
             )
-            lines.append(f'  {node_id} [label=<{port_table}>];')
+            lines.append(f'  {node_id} [label=<{table}>];')
 
-        # The JSON may contain top-level RTL primitives alongside module instances.
-        # Keep them visible as a clearly identified logic region rather than
-        # inventing internal functional blocks that are not present in the JSON.
-        logic_node = None
-        if primitive_cells:
-            logic_node = "top_level_logic"
-            logic_table = (
-                '<TABLE BORDER="1" CELLBORDER="0" CELLPADDING="8" COLOR="#000000">'
-                '<TR><TD BGCOLOR="#ffffff"><B>Top-level RTL logic</B></TD></TR>'
-                f'<TR><TD><FONT POINT-SIZE="9">{len(primitive_cells)} primitive cells</FONT></TD></TR>'
-                '</TABLE>'
+        # Identify only signals crossing the boundary of the top-level behavioural
+        # logic. No primitive-to-primitive nets are emitted into the schematic.
+        external_sources, external_sinks = set(), set()
+        for _, bits, direction in top_ports.values():
+            if direction == "input":
+                external_sources.update(bits)
+            elif direction == "output":
+                external_sinks.update(bits)
+        for cell in instances.values():
+            for port_name, bits in cell.get("connections", {}).items():
+                direction = cell.get("port_directions", {}).get(port_name)
+                if direction == "output":
+                    external_sources.update(str(bit) for bit in bits)
+                elif direction == "input":
+                    external_sinks.update(str(bit) for bit in bits)
+
+        logic_inputs, logic_outputs = set(), set()
+        for _, cell in primitive_cells:
+            for port_name, bits in cell.get("connections", {}).items():
+                direction = cell.get("port_directions", {}).get(port_name)
+                if direction == "input":
+                    logic_inputs.update(str(bit) for bit in bits if str(bit) in external_sources)
+                elif direction == "output":
+                    logic_outputs.update(str(bit) for bit in bits if str(bit) in external_sinks)
+
+        # Resolve readable signal names and bus widths from Yosys netnames.
+        bit_names, net_widths = {}, {}
+        for net_name, net in module.get("netnames", {}).items():
+            if net_name.startswith("$"):
+                continue
+            net_bits = [str(bit) for bit in net.get("bits", [])]
+            net_widths[net_name] = len(net_bits)
+            for bit in net_bits:
+                bit_names.setdefault(bit, net_name)
+
+        logic_node = "top_level_logic" if primitive_cells and (logic_inputs or logic_outputs) else None
+        logic_pins = {"in": {}, "out": {}}
+        if logic_node:
+            def make_logic_rows(bit_set, side):
+                grouped_names = {}
+                for bit in bit_set:
+                    name = bit_names.get(bit, f"net_{bit}")
+                    grouped_names.setdefault(name, set()).add(bit)
+                rows = []
+                for name, bits in sorted(grouped_names.items()):
+                    anchor = port_ident(f"logic_{side}_{name}")
+                    for bit in bits:
+                        logic_pins[side][bit] = anchor
+                    width = len(bits)
+                    suffix = f" [{width-1}:0]" if width > 1 else ""
+                    marker = "▶" if side == "in" else "◀"
+                    rows.append(f'<TR><TD PORT="{anchor}" ALIGN="LEFT">{marker} {esc(name + suffix)}</TD></TR>')
+                return rows
+
+            input_rows = make_logic_rows(logic_inputs, "in")
+            output_rows = make_logic_rows(logic_outputs, "out")
+            row_count = max(len(input_rows), len(output_rows), 1)
+            body_rows = []
+            for index in range(row_count):
+                left = input_rows[index] if index < len(input_rows) else '<TR><TD></TD></TR>'
+                right = output_rows[index] if index < len(output_rows) else '<TR><TD></TD></TR>'
+                left_cell = left[left.find('<TD'):left.rfind('</TR>')]
+                right_cell = right[right.find('<TD'):right.rfind('</TR>')]
+                body_rows.append(f'<TR>{left_cell}{right_cell}</TR>')
+            table = (
+                '<TABLE BORDER="1" CELLBORDER="0" CELLPADDING="6" CELLSPACING="0" COLOR="black">'
+                f'<TR><TD COLSPAN="2"><B>{esc(top)}</B><BR/>'
+                f'<FONT POINT-SIZE="9">{len(primitive_cells)} internal RTL operations</FONT></TD></TR>'
+                + "".join(body_rows) + '</TABLE>'
             )
-            lines.append(f'  {logic_node} [label=<{logic_table}>];')
+            lines.append(f'  {logic_node} [label=<{table}>];')
 
-        # Resolve bit drivers and sinks to actual module ports.
+        # Build endpoint maps using only module ports, top-level ports and the
+        # behavioural-logic boundary pins. This intentionally hides internal nets.
         drivers, sinks = {}, {}
         for port_name, (node_id, bits, direction) in top_ports.items():
             target = drivers if direction == "input" else sinks if direction == "output" else None
@@ -923,85 +991,39 @@ class eda(tk.Tk):
                 if target is not None:
                     for bit in bits:
                         target.setdefault(str(bit), []).append((node_id, anchor, port_name))
-
-        # Aggregate primitive logic connections at the boundary of the logic block.
-        # It is deliberately shown as one region; the gate-level button expands cells.
         if logic_node:
-            for _, cell in primitive_cells:
-                for port_name, bits in cell.get("connections", {}).items():
-                    direction = cell.get("port_directions", {}).get(port_name)
-                    target = sinks if direction == "input" else drivers if direction == "output" else None
-                    if target is not None:
-                        for bit in bits:
-                            target.setdefault(str(bit), []).append((logic_node, None, port_name))
+            for bit, anchor in logic_pins["in"].items():
+                sinks.setdefault(bit, []).append((logic_node, anchor, bit_names.get(bit, bit)))
+            for bit, anchor in logic_pins["out"].items():
+                drivers.setdefault(bit, []).append((logic_node, anchor, bit_names.get(bit, bit)))
 
-        bit_names = {}
-        for net_name, net in module.get("netnames", {}).items():
-            if net_name.startswith("$"):
-                continue
-            for bit in net.get("bits", []):
-                bit_names.setdefault(str(bit), net_name)
-
+        # Bits sharing the same source/destination port pair become one bus edge.
         grouped = {}
-        for bit, source_list in drivers.items():
-            for src_node, src_port, src_name in source_list:
-                for dst_node, dst_port, dst_name in sinks.get(bit, []):
+        for bit in set(drivers) & set(sinks):
+            for src_node, src_pin, _ in drivers[bit]:
+                for dst_node, dst_pin, _ in sinks[bit]:
                     if src_node == dst_node:
                         continue
-                    key = (src_node, src_port, dst_node, dst_port)
-                    grouped.setdefault(key, set())
-                    label = bit_names.get(bit)
-                    if label:
-                        grouped[key].add(label)
+                    key = (src_node, src_pin, dst_node, dst_pin)
+                    grouped.setdefault(key, set()).add(bit_names.get(bit, ""))
 
-        # Fan-out nets (especially clocks and reset) share one junction rather
-        # than drawing several independent long wires from the same input pin.
-        by_source = {}
-        for (src_node, src_port, dst_node, dst_port), names in grouped.items():
-            by_source.setdefault((src_node, src_port), []).append((dst_node, dst_port, names))
+        for (src_node, src_pin, dst_node, dst_pin), names in grouped.items():
+            src = f'{src_node}:{src_pin}:e' if src_pin else src_node
+            dst = f'{dst_node}:{dst_pin}:w' if dst_pin else dst_node
+            clean_names = sorted(name for name in names if name)
+            if len(clean_names) == 1:
+                label = clean_names[0]
+            elif len(clean_names) > 1:
+                label = f'{clean_names[0]} [{len(clean_names)} signals]'
+            else:
+                label = ""
+            label_attr = f', xlabel="{esc(label)}"' if label else ""
+            lines.append(f'  {src} -> {dst} [color="black", penwidth=2.2, arrowsize=0.70{label_attr}];')
 
-        for source_index, ((src_node, src_port), destinations) in enumerate(by_source.items()):
-            source = f'{src_node}:{src_port}:e' if src_port else src_node
-            source_names = set()
-            for _, _, names in destinations:
-                source_names.update(names)
-            color = signal_color(" ".join(source_names)) if source_names else "#000000"
-            fanout = len(destinations) > 1 and src_node.startswith("n_topport_")
-            if fanout:
-                junction = f"fanout_{source_index}"
-                lines.append(f'  {junction} [shape=point, width=0.07, height=0.07, label="", color="{color}", fillcolor="{color}", style=filled];')
-                lines.append(f'  {source} -> {junction} [color="{color}", penwidth=1.45, arrowhead=none];')
-                source = junction
-            for dst_node, dst_port, names in destinations:
-                clean_names = sorted(names)
-                label = ", ".join(clean_names[:2])
-                if len(clean_names) > 2:
-                    label += f" +{len(clean_names)-2} nets"
-                dst = f'{dst_node}:{dst_port}:w' if dst_port else dst_node
-                attrs = [f'color="{color}"', f'fontcolor="{color}"']
-                if label and (not fanout or dst_node == destinations[0][0]):
-                    attrs.append(f'xlabel="{esc(label)}"')
-                lines.append(f'  {source} -> {dst} [{", ".join(attrs)}];')
-
-        # Guide the layout into a conventional left-to-right datapath instead
-        # of letting Graphviz place blocks solely by whichever net has most edges.
-        # These ranks describe the actual top-level module instances in this RTL.
-        stage_one = [ident(name) for name in ("u_lfsr", "u_chaos", "top_level_logic")
-                     if name in instances or name == "top_level_logic" and logic_node]
-        stage_two = [ident("u_alu")] if "u_alu" in instances else []
-        stage_three = [ident("u_pwm")] if "u_pwm" in instances else []
-        for stage in (stage_one, stage_two, stage_three):
-            if len(stage) > 1:
-                lines.append('  { rank=same; ' + "; ".join(stage) + '; }')
-        # Invisible ordering constraints establish the intended signal-flow direction.
-        if stage_one and stage_two:
-            for source in stage_one:
-                lines.append(f'  {source} -> {stage_two[0]} [style=invis, weight=8];')
-        if stage_two and stage_three:
-            lines.append(f'  {stage_two[0]} -> {stage_three[0]} [style=invis, weight=8];')
+        # Preserve a left-to-right architectural arrangement without hard-wiring
+        # the renderer to any particular design's internal primitive topology.
         lines.append("}")
         return "\n".join(lines)
-
     def generate_hierarchical_rtl_schematic(self):
         """Render the RTL hierarchy as module blocks, not a flattened cell tangle."""
         if self.project_dir is None:
@@ -1058,8 +1080,12 @@ class eda(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
         self.after(100, self.poll_yosys_queue)
 
-    def build_gate_level_dot(self, json_path, top):
-        """Build a monochrome, pin-accurate cell schematic from Yosys JSON."""
+    def build_gate_level_dot(self, json_path, top, large_layout=False):
+        """Build a monochrome, pin-accurate cell schematic from Yosys JSON.
+
+        Large designs use a force-directed layout so Graphviz does not spend
+        excessive time on global layered/orthogonal routing.
+        """
         data = json.loads(json_path.read_text(encoding="utf-8"))
         modules = data.get("modules", {})
         if top not in modules:
@@ -1074,17 +1100,32 @@ class eda(tk.Tk):
         def safe(value):
             return "n_" + re.sub(r"[^A-Za-z0-9_]", "_", str(value))
 
+        if large_layout:
+            # sfdp is Graphviz's scalable multilevel force-directed engine.
+            # Curved/straight splines are substantially cheaper than ortho routing.
+            graph_attrs = (
+                ' bgcolor="white", pad="0.25", nodesep="0.18", sep="+4", '
+                'splines=curved, overlap=prism, pack=true, packmode="graph", '
+                'K=1.0, maxiter=500, outputorder=edgesfirst, '
+                'fontname="Arial", labelloc=t, fontsize=18, label="' + esc(top) + '"'
+            )
+        else:
+            #layered layout remains preferable for smaller circuits, polyline routing avoids the very expensive ortho router on dense netlists
+            graph_attrs = (
+                ' rankdir=LR, bgcolor="white", pad="0.25", nodesep="0.28", ranksep="0.65", '
+                'splines=curved, concentrate=false, overlap=false, outputorder=edgesfirst, '
+                'mclimit=1.0, remincross=true, fontname="Arial", labelloc=t, fontsize=18, '
+                'label="' + esc(top) + '"'
+            )
         lines = [
             "digraph GATE_LEVEL {",
-            ' graph [rankdir=LR, bgcolor="white", pad="0.25", nodesep="0.28", ranksep="0.65", '
-            'splines=ortho, concentrate=false, overlap=false, outputorder=edgesfirst, '
-            'fontname="Arial", labelloc=t, fontsize=18, label="' + esc(top) + '"];',
+            ' graph [' + graph_attrs + '];',
             ' node [shape=plain, fontname="Arial", fontsize=9];',
             ' edge [color="black", fontcolor="black", fontname="Arial", fontsize=7, '
             'penwidth=1.0, arrowsize=0.55];'
         ]
 
-        # Give every top-level port a real connection anchor.
+        #give every top level port a real connection anchor
         top_ports = {}
         for pname, port in module.get("ports", {}).items():
             bits = [str(b) for b in port.get("bits", [])]
@@ -1097,7 +1138,7 @@ class eda(tk.Tk):
             lines.append(f' {node} [label=<{table}>];')
             top_ports[pname] = (node, port_id, direction, bits)
 
-        # Each standard/generic cell is a separate rectangular symbol with named pins.
+        #each standard/generic cell is a separate rectangular symbol with named pins
         cell_pins = {}
         for cname, cell in cells.items():
             node = safe("cell_" + cname)
@@ -1119,8 +1160,7 @@ class eda(tk.Tk):
                      + ''.join(rows) + '</TABLE>')
             lines.append(f' {node} [label=<{table}>];')
 
-        # Collapse bit-level connections into bus edges between matching cell pins.
-        # This keeps wide datapaths readable and avoids hundreds of redundant wires.
+        #collapse bit level connections into bus edges between matching cell pins, this keeps wide datapaths readable and avoids hundreds of redundant wires, like in prev. revs
         bit_names = {}
         for net_name, net in module.get("netnames", {}).items():
             # Ignore Yosys-generated source-location names; they make unreadable wire labels.
@@ -1168,27 +1208,28 @@ class eda(tk.Tk):
             label_attr = f', xlabel="{esc(label)}"' if label else ""
             lines.append(f" {src} -> {dst} [arrowhead=normal{label_attr}];")
 
-        # Put primary inputs/outputs at the outside edges of the cell network.
-        input_ids = [safe("top_" + n) for n, (_, _, d, _) in top_ports.items() if d == "input"]
-        output_ids = [safe("top_" + n) for n, (_, _, d, _) in top_ports.items() if d == "output"]
-        if input_ids:
-            lines.append('{ rank=source; ' + '; '.join(input_ids) + '; }')
-        if output_ids:
-            lines.append('{ rank=sink; ' + '; '.join(output_ids) + '; }')
+        #layer constraints are useful in dot, but sfdp is force-directed and intentionally ignores rank groups
+        if not large_layout:
+            input_ids = [safe("top_" + n) for n, (_, _, d, _) in top_ports.items() if d == "input"]
+            output_ids = [safe("top_" + n) for n, (_, _, d, _) in top_ports.items() if d == "output"]
+            if input_ids:
+                lines.append('{ rank=source; ' + '; '.join(input_ids) + '; }')
+            if output_ids:
+                lines.append('{ rank=sink; ' + '; '.join(output_ids) + '; }')
         lines.append('}')
         return "\n".join(lines)
 
-    def generate_gate_level_schematic(self):
-        """Render every cell from synthesized.json in a monochrome schematic."""
+    def generate_gate_level_schematic(self, json_path=None, output_stem="gate_level_schematic", display_name="generic gate-level"):
+        # Render every cell from the selected Yosys JSON netlist.
         if self.project_dir is None:
-            messagebox.showwarning("no project", "Create or open an EDA2 project first.")
+            messagebox.showwarning("no project", "create or open an EDA2 project first")
             return
         if self.yosys_running:
-            messagebox.showinfo("EDA tool running", "A Yosys/Graphviz operation is already running. Please wait for it to finish.")
+            messagebox.showinfo("tool already running", "a yosys/graphviz operation is already running, wait for it to finish")
             return
-        json_path = self.project_dir / "synthesis" / "synthesized.json"
+        json_path = Path(json_path) if json_path is not None else self.project_dir / "synthesis" / "synthesized.json"
         if not json_path.is_file():
-            messagebox.showerror("Gate-level JSON not found", f"Could not find {json_path}. Run synthesis first.")
+            messagebox.showerror("gate level JSON not found", f"could not find {json_path}. run synth first")
             return
         top = self.find_json_top_module(json_path)
         top_file = self.project_dir / "synthesis" / "top_module.txt"
@@ -1198,49 +1239,185 @@ class eda(tk.Tk):
             except OSError:
                 pass
         if not top:
-            messagebox.showerror("Top module not identified", "EDA2 could not identify a unique top module in synthesized.json.")
+            messagebox.showerror("top module not identified", "EDA2 could not identify a unique top module in synthesized.json.")
             return
         env, tool_dirs, suite_root = self.tool_environment()
         graphviz_exe = self.find_icarus_executable("dot", tool_dirs)
         if graphviz_exe is None:
-            messagebox.showerror("Graphviz not found", "Could not find dot.exe under EDA/dependencies.")
+            messagebox.showerror("graphviz not found", "could not find dot.exe under EDA/dependencies.")
             return
         schematic_dir = self.project_dir / "schematic"
         schematic_dir.mkdir(parents=True, exist_ok=True)
-        dot_path = schematic_dir / "gate_level_schematic.dot"
-        svg_path = schematic_dir / "gate_level_schematic.svg"
+        svg_path = schematic_dir / f"{output_stem}.svg"
+        dot_path = None
+        temporary_svg = None
         try:
-            dot_path.write_text(self.build_gate_level_dot(json_path, top), encoding="utf-8")
+            json_data = json.loads(json_path.read_text(encoding="utf-8"))
+            cell_count = len(json_data.get("modules", {}).get(top, {}).get("cells", {}))
+            # sfdp is used for larger netlists; dot is retained for small designs
+            # where its left-to-right layered arrangement is clearer.
+            large_layout = cell_count >= 1200
+            sfdp_exe = Path(graphviz_exe).with_name("sfdp.exe" if os.name == "nt" else "sfdp")
+            if large_layout and sfdp_exe.is_file():
+                layout_exe = str(sfdp_exe)
+                layout_name = "sfdp (scalable force-directed)"
+            elif large_layout:
+                layout_exe = graphviz_exe
+                layout_name = "dot (fast polyline fallback; sfdp not found)"
+                large_layout = False
+            else:
+                layout_exe = graphviz_exe
+                layout_name = "dot (layered polyline)"
+            dot_text = self.build_gate_level_dot(json_path, top, large_layout=large_layout)
+            fd, temporary_dot = tempfile.mkstemp(
+                prefix=f"{output_stem}_", suffix=".dot", dir=str(schematic_dir)
+            )
+            os.close(fd)
+            dot_path = Path(temporary_dot)
+            dot_path.write_text(dot_text, encoding="utf-8")
+            fd, temporary_svg_name = tempfile.mkstemp(
+                prefix=f"{output_stem}_render_", suffix=".svg", dir=str(schematic_dir)
+            )
+            os.close(fd)
+            temporary_svg = Path(temporary_svg_name)
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            messagebox.showerror("Gate-level schematic error", f"Could not build the cell schematic: {exc}")
+            messagebox.showerror("gate level schematic error", f"could not prepare the cell schematic in {schematic_dir}: {exc}")
             return
         self.yosys_running = True
-        self.consoleprint(f"Generating monochrome gate-level schematic from {json_path.name}...\n")
-        self.consoleprint(f"Top module: {top}\n")
-        self.consoleprint("Every cell is shown individually; wires and symbols are black on white.\n")
+        self.consoleprint(f"preparing {display_name} schematic from {json_path.name}...\n")
+        self.consoleprint(f"top module: {top} | {cell_count:,} cells\n")
+        self.consoleprint(f"layout engine: {layout_name}\n")
+        self.consoleprint("rendering individual cells and connections...\n")
 
         def worker():
             try:
-                result = subprocess.run([graphviz_exe, "-Tsvg", str(dot_path), "-o", str(svg_path)],
-                                        cwd=schematic_dir, env=env, capture_output=True, text=True)
+                self.yosys_queue.put(("stage", f"Graphviz layout started ({layout_name})..."))
+                #hard 300s timeout so that it doesnt stay hanging forever on large designs, if it times out, the previous SVG is preserved
+                result = subprocess.run(
+                    [layout_exe, "-Tsvg", str(dot_path), "-o", str(temporary_svg)],
+                    cwd=schematic_dir, env=env, capture_output=True, text=True, timeout=300
+                )
                 self.yosys_queue.put(("graphviz", result.stdout, result.stderr, result.returncode))
-                if result.returncode != 0 or not svg_path.is_file() or svg_path.stat().st_size == 0:
-                    self.yosys_queue.put(("done", False, "Graphviz failed to create the gate-level schematic."))
+                if result.returncode != 0 or not temporary_svg.is_file() or temporary_svg.stat().st_size == 0:
+                    self.yosys_queue.put(("done", False, "graphviz failed to create the gate level schematic. See graphviz output above"))
                 else:
-                    self.yosys_queue.put(("done", True, "Monochrome gate-level schematic created: schematic/gate_level_schematic.svg"))
+                    # Replace the previous SVG only after a complete successful render.
+                    os.replace(temporary_svg, svg_path)
+                    self.yosys_queue.put(("done", True, f"{display_name} schematic created using {layout_name}: schematic/{output_stem}.svg"))
+            except subprocess.TimeoutExpired:
+                self.yosys_queue.put(("done", False, f"graphviz exceeded the 300-second timeout {layout_name}. The previous SVG, if any, is preserved"))
             except Exception as exc:
-                self.yosys_queue.put(("done", False, f"Gate-level schematic generation error: {exc}"))
+                self.yosys_queue.put(("done", False, f"{display_name} schematic generation error {exc}"))
+            finally:
+                for temporary_path in (dot_path, temporary_svg):
+                    if temporary_path is not None:
+                        try:
+                            temporary_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
         threading.Thread(target=worker, daemon=True).start()
         self.after(100, self.poll_yosys_queue)
 
-    def generate_json_schematic(self, schematic_type):
-        """Render an existing Yosys JSON file through Yosys show and Graphviz."""
+    def generate_technology_mapped_schematic(self):
+        """Map the active RTL to Sky130 cells, export JSON, then use the shared cell viewer."""
         if self.project_dir is None:
             messagebox.showwarning("no project", "Create or open an EDA2 project first.")
             return
         if self.yosys_running:
-            messagebox.showinfo("EDA tool running", "A Yosys operation is already running. Please wait for it to finish.")
+            messagebox.showinfo("tool already running", "Wait for the current Yosys/Graphviz operation to finish.")
+            return
+        source_path = self.project_dir / "verilog" / "design.v"
+        if self.verilog_editor is not None and self.verilog_editor.winfo_exists():
+            self.sync_editors_to_project()
+        if not source_path.is_file() or not source_path.read_text(encoding="utf-8").strip():
+            messagebox.showwarning("no Verilog RTL", "Enter your design RTL before technology mapping.")
+            return
+        liberty_path = filedialog.askopenfilename(
+            title="Select Sky130 Liberty timing file",
+            initialdir=str(self.dependencies_dir),
+            filetypes=[("Liberty files", "*.lib"), ("All files", "*.*")]
+        )
+        if not liberty_path:
+            self.consoleprint("Sky130 technology mapping cancelled: no Liberty file selected.\n")
+            return
+        liberty_path = Path(liberty_path).resolve()
+        if not liberty_path.is_file():
+            messagebox.showerror("Liberty file not found", f"Could not find {liberty_path}")
+            return
+        top_file = self.project_dir / "synthesis" / "top_module.txt"
+        top = top_file.read_text(encoding="utf-8").strip() if top_file.is_file() else None
+        if not top:
+            tops = self.detect_top_modules(source_path.read_text(encoding="utf-8"))
+            if not tops:
+                messagebox.showerror("top module not found", "Could not identify a Verilog top module.")
+                return
+            top = tops[0]
+        env, tool_dirs, suite_root = self.tool_environment()
+        if suite_root is None:
+            messagebox.showerror("Yosys not found", "Could not find OSS CAD Suite under EDA/dependencies.")
+            return
+        yosys_exe = suite_root / "bin" / "yosys.exe"
+        if not yosys_exe.is_file():
+            messagebox.showerror("Yosys not found", f"Could not find {yosys_exe}")
+            return
+        output_dir = self.project_dir / "synthesis"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        mapped_json = output_dir / "sky130_mapped.json"
+        mapped_verilog = output_dir / "sky130_mapped.v"
+        script_path = output_dir / "run_sky130_mapping.ys"
+        def yp(path):
+            return path.resolve().as_posix().replace('"', '\\"')
+        script = (
+            f'read_verilog "{yp(source_path)}"\n'
+            f'hierarchy -check -top {top}\n'
+            'synth -top ' + top + ' -noabc\n'
+            f'dfflibmap -liberty "{yp(liberty_path)}"\n'
+            f'abc -liberty "{yp(liberty_path)}"\n'
+            'clean\n'
+            f'write_verilog -noattr "{yp(mapped_verilog)}"\n'
+            f'write_json "{yp(mapped_json)}"\n'
+            f'stat -liberty "{yp(liberty_path)}"\n'
+        )
+        script_path.write_text(script, encoding="utf-8")
+        launcher_path = output_dir / "run_sky130_mapping.cmd"
+        environment_bat = suite_root / "environment.bat"
+        if os.name == "nt" and environment_bat.is_file():
+            launcher_path.write_text(
+                "@echo off\r\n" + f'call "{environment_bat}"\r\n'
+                "if errorlevel 1 exit /b %errorlevel%\r\n"
+                f'"{yosys_exe}" -s "{script_path}"\r\n'
+                "exit /b %errorlevel%\r\n", encoding="utf-8"
+            )
+            command = ["cmd.exe", "/d", "/c", str(launcher_path)]
+        else:
+            command = [str(yosys_exe), "-s", str(script_path)]
+        self.yosys_running = True
+        self.consoleprint(f"Starting Sky130 technology mapping for {top}...\n")
+        self.consoleprint(f"Liberty: {liberty_path}\n")
+        self.consoleprint("Yosys is mapping sequential and combinational logic to library cells.\n")
+        def worker():
+            try:
+                result = subprocess.run(command, cwd=output_dir, env=env, capture_output=True, text=True)
+                self.yosys_queue.put(("yosys", result.stdout, result.stderr, result.returncode))
+                if result.returncode != 0:
+                    self.yosys_queue.put(("done", False, f"Sky130 technology mapping failed (Yosys exit code {result.returncode})."))
+                elif not mapped_json.is_file() or mapped_json.stat().st_size == 0:
+                    self.yosys_queue.put(("done", False, "Yosys completed but did not produce sky130_mapped.json."))
+                else:
+                    self.yosys_queue.put(("render_technology", str(mapped_json)))
+            except Exception as exc:
+                self.yosys_queue.put(("done", False, f"Sky130 mapping error: {exc}"))
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, self.poll_yosys_queue)
+
+    def generate_json_schematic(self, schematic_type):
+        #render an existing yosys json file through yosys show and graphviz
+        if self.project_dir is None:
+            messagebox.showwarning("no project", "create or open an EDA2 project first")
+            return
+        if self.yosys_running:
+            messagebox.showinfo("tool running", "yosys is already running. wait for it to finish")
             return
 
         output_dir = self.project_dir / "synthesis"
@@ -1256,7 +1433,7 @@ class eda(tk.Tk):
         if not json_path.is_file():
             messagebox.showerror(
                 f"{description} JSON not found",
-                f"Could not find {json_path.name} in the project's synthesis folder. Run synthesis first."
+                f"could not find {json_path.name} in the project's synthesis folder. run synth first"
             )
             return
 
@@ -1278,15 +1455,15 @@ class eda(tk.Tk):
 
         env, tool_dirs, suite_root = self.tool_environment()
         if suite_root is None:
-            messagebox.showerror("Yosys not found", "Could not find the OSS CAD Suite under EDA/dependencies.")
+            messagebox.showerror("yosys not found", "could not find the OSS CAD Suite under EDA/dependencies.")
             return
         yosys_exe = suite_root / "bin" / "yosys.exe"
         if not yosys_exe.is_file():
-            messagebox.showerror("Yosys not found", f"Could not find yosys.exe at {yosys_exe}")
+            messagebox.showerror("yosys not found", f"Could not find yosys.exe at {yosys_exe}")
             return
         graphviz_exe = self.find_icarus_executable("dot", tool_dirs)
         if graphviz_exe is None:
-            messagebox.showerror("Graphviz not found", "Could not find dot.exe under EDA/dependencies.")
+            messagebox.showerror("graphviz not found", "could not find dot.exe under EDA/dependencies.")
             return
 
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1322,7 +1499,7 @@ class eda(tk.Tk):
 
         self.yosys_running = True
         self.consoleprint(f"Generating {description} schematic from existing {json_path.name}...\n")
-        self.consoleprint(f"Top module: {top}\n")
+        self.consoleprint(f"top module: {top}\n")
 
         def worker():
             try:
@@ -1332,10 +1509,10 @@ class eda(tk.Tk):
                 )
                 self.yosys_queue.put(("yosys", yosys_result.stdout, yosys_result.stderr, yosys_result.returncode))
                 if yosys_result.returncode != 0:
-                    self.yosys_queue.put(("done", False, f"Yosys failed while creating {description} DOT ({yosys_result.returncode})."))
+                    self.yosys_queue.put(("done", False, f"yosys failed while creating {description} DOT ({yosys_result.returncode})."))
                     return
                 if not dot_path.is_file() or dot_path.stat().st_size == 0:
-                    self.yosys_queue.put(("done", False, f"Yosys did not create a valid {dot_path.name}."))
+                    self.yosys_queue.put(("done", False, f"yosys did not create a valid {dot_path.name}."))
                     return
                 graphviz_result = subprocess.run(
                     [graphviz_exe, "-Tsvg", str(dot_path), "-o", str(svg_path)],
