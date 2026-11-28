@@ -93,6 +93,8 @@
 # -> rev 1.34 tried changing the elk layout settings to fix the missing wires in the sky130 schematic, but it messed up the layout
 #
 # -> rev 1.35 reverted that elk setting because it made the sky130 blocks line up vertically and also messed up the rtl schematic
+# 
+# -> rev 1.36 fixed the sky130 tech mapping issue in the synthesised .json and the output svg
 import json, os, re, shutil, subprocess, tempfile, tkinter as tk, zipfile, threading, queue
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
@@ -1167,9 +1169,17 @@ class eda(tk.Tk):
                     target.setdefault(bit, []).append((node_id, pin_id))
 
         # Every generic or technology-mapped cell gets one node and one port per pin.
+        # For library-mapped cells, Yosys may store pin directions on the
+        # corresponding Liberty module definition instead of on each instance.
         for cname, cell in cells.items():
             node_id = safe("cell_" + cname)
+            cell_type = str(cell.get("type", "cell"))
             directions = cell.get("port_directions", {})
+            if not directions and cell_type in modules:
+                directions = {
+                    pin_name: pin_info.get("direction", "inout")
+                    for pin_name, pin_info in modules[cell_type].get("ports", {}).items()
+                }
             connections = cell.get("connections", {})
             ports = []
             pin_rows = []
@@ -1190,7 +1200,6 @@ class eda(tk.Tk):
                 if target is not None:
                     for bit in bits:
                         target.setdefault(bit, []).append((node_id, pin_id))
-            cell_type = str(cell.get("type", "cell"))
             instance_label = str(cname)
             max_chars = max([len(instance_label), len(cell_type)] + [len(row[1]) for row in pin_rows] + [8])
             width = max(112, min(260, 28 + max_chars * 7))
@@ -1520,6 +1529,8 @@ main().catch(error => { console.error(error && error.stack ? error.stack : error
             f'abc -liberty "{yp(liberty_path)}"\n'
             'clean\n'
             f'write_verilog -noattr "{yp(mapped_verilog)}"\n'
+            # Load the library cell module definitions so JSON includes pin directions.
+            f'read_liberty -lib "{yp(liberty_path)}"\n'
             f'write_json "{yp(mapped_json)}"\n'
             f'stat -liberty "{yp(liberty_path)}"\n'
         )
